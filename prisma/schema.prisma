@@ -1,0 +1,254 @@
+// Smart Attendance Management System — Prisma schema
+// PostgreSQL. MVP scope: no device fingerprinting, no geofencing.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  // Pooled (PgBouncer) connection used at runtime.
+  url       = env("DATABASE_URL")
+  // Direct connection used by `prisma migrate` / `db push` only.
+  directUrl = env("DIRECT_URL")
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum Role {
+  ADMIN
+  FACULTY
+  STUDENT
+}
+
+enum SessionStatus {
+  SCHEDULED
+  ACTIVE
+  CLOSED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  ABSENT
+}
+
+enum AuditAction {
+  LOGIN
+  LOGOUT
+  USER_CREATED
+  USER_UPDATED
+  USER_DELETED
+  ENTITY_CREATED
+  ENTITY_UPDATED
+  ENTITY_DELETED
+  SESSION_CREATED
+  SESSION_CLOSED
+  QR_GENERATED
+  ATTENDANCE_MARKED
+  SCAN_REJECTED_EXPIRED
+  SCAN_REJECTED_INVALID
+  REPLAY_BLOCKED
+  CHALLENGE_FAILED
+  RATE_LIMITED
+  CSV_EXPORTED
+}
+
+// ─── Identity ───────────────────────────────────────────────────────────────
+
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  passwordHash String
+  name         String
+  role         Role
+  isActive     Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  student      Student?
+  faculty      Faculty?
+  auditLogs    AuditLog[] @relation("AuditActor")
+
+  @@index([role])
+  @@map("users")
+}
+
+model Student {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  rollNumber String  @unique
+  sectionId String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  section   Section            @relation(fields: [sectionId], references: [id])
+  records   AttendanceRecord[]
+
+  @@index([sectionId])
+  @@map("students")
+}
+
+model Faculty {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  employeeId   String   @unique
+  departmentId String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department   Department          @relation(fields: [departmentId], references: [id])
+  sessions     AttendanceSession[]
+
+  @@index([departmentId])
+  @@map("faculty")
+}
+
+// ─── Org structure ──────────────────────────────────────────────────────────
+
+model Department {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  code      String    @unique
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  faculty   Faculty[]
+  courses   Course[]
+  sections  Section[]
+
+  @@map("departments")
+}
+
+model Course {
+  id           String   @id @default(cuid())
+  name         String
+  code         String   @unique
+  credits      Int      @default(3)
+  departmentId String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  department   Department          @relation(fields: [departmentId], references: [id])
+  sessions     AttendanceSession[]
+
+  @@index([departmentId])
+  @@map("courses")
+}
+
+model Section {
+  id           String   @id @default(cuid())
+  name         String
+  code         String   @unique
+  year         Int
+  semester     Int
+  departmentId String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  department   Department          @relation(fields: [departmentId], references: [id])
+  students     Student[]
+  sessions     AttendanceSession[]
+
+  @@index([departmentId])
+  @@map("sections")
+}
+
+// ─── Attendance ─────────────────────────────────────────────────────────────
+
+model AttendanceSession {
+  id          String        @id @default(cuid())
+  title       String
+  status      SessionStatus @default(SCHEDULED)
+  courseId    String
+  sectionId   String
+  facultyId   String
+
+  // challengeSeed -> public binding value placed inside the QR JWT.
+  // codeSecret    -> server-only HMAC key used to derive the rotating
+  //                  classroom code; NEVER leaves the server / never in the QR.
+  challengeSeed String
+  codeSecret    String
+
+  startedAt   DateTime?
+  endedAt     DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  course      Course             @relation(fields: [courseId], references: [id])
+  section     Section            @relation(fields: [sectionId], references: [id])
+  faculty     Faculty            @relation(fields: [facultyId], references: [id])
+  windows     ChallengeWindow[]
+  records     AttendanceRecord[]
+
+  @@index([facultyId])
+  @@index([sectionId])
+  @@index([courseId])
+  @@index([status])
+  @@map("attendance_sessions")
+}
+
+// One row per 20-second rotation window of a live session.
+// Holds the QR nonce (unique => stale-token replay detectable) and the
+// classroom code shown on screen for that window.
+model ChallengeWindow {
+  id          String   @id @default(cuid())
+  sessionId   String
+  windowIndex Int
+  nonce       String   @unique
+  code        String
+  issuedAt    DateTime @default(now())
+  expiresAt   DateTime
+
+  session     AttendanceSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  records     AttendanceRecord[]
+
+  @@unique([sessionId, windowIndex])
+  @@index([expiresAt])
+  @@map("challenge_windows")
+}
+
+model AttendanceRecord {
+  id               String           @id @default(cuid())
+  sessionId        String
+  studentId        String
+  challengeWindowId String?
+  status           AttendanceStatus @default(PRESENT)
+  nonce            String
+  markedAt         DateTime         @default(now())
+
+  session          AttendanceSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  student          Student           @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  challengeWindow  ChallengeWindow?  @relation(fields: [challengeWindowId], references: [id])
+
+  // One attendance per student per session (also blocks nonce replay by the
+  // same student, since a second submission collides on this constraint).
+  @@unique([sessionId, studentId])
+  @@index([studentId])
+  @@index([status])
+  @@map("attendance_records")
+}
+
+// ─── Audit ──────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  action     AuditAction
+  actorId    String?
+  actorRole  Role?
+  entity     String?
+  entityId   String?
+  metadata   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime    @default(now())
+
+  actor      User?       @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([action])
+  @@index([actorId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
