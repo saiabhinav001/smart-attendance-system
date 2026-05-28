@@ -14,6 +14,21 @@ export async function getStudentContext(userId: string) {
   return student;
 }
 
+/**
+ * Lightweight identity for the scan/verify hot path — selects only the fields
+ * those routes need (no joins), reducing per-request query overhead.
+ */
+export async function getStudentIdentity(userId: string) {
+  const student = await prisma.student.findUnique({
+    where: { userId },
+    select: { id: true, sectionId: true, rollNumber: true },
+  });
+  if (!student) {
+    throw new AppError("FORBIDDEN", "No student profile for this account", 403);
+  }
+  return student;
+}
+
 export type StudentStats = {
   overall: {
     total: number;
@@ -31,6 +46,7 @@ export type StudentStats = {
     percentage: number;
   }>;
   trend: Array<{ label: string; present: number; late: number }>;
+  recent: HistoryItem[];
 };
 
 /**
@@ -109,10 +125,25 @@ export async function getStudentStats(
     }
   }
 
+  // Recent items derived from the records already loaded above — avoids a
+  // second attendance-records query on the student dashboard.
+  const recent: HistoryItem[] = [...records]
+    .sort((a, b) => b.markedAt.getTime() - a.markedAt.getTime())
+    .slice(0, 5)
+    .map((r) => ({
+      id: r.id,
+      status: r.status,
+      markedAt: r.markedAt.toISOString(),
+      courseCode: r.session.course.code,
+      courseName: r.session.course.name,
+      sessionTitle: r.session.title,
+    }));
+
   return {
     overall: { total, attended, present, late, absent, percentage },
     byCourse,
     trend,
+    recent,
   };
 }
 

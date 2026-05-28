@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import type { LucideIcon } from "lucide-react";
 import {
@@ -57,6 +57,7 @@ const RESULT_META: Record<
 function failureKind(code: string): ResultKind {
   switch (code) {
     case "QR_EXPIRED":
+    case "CHALLENGE_EXPIRED":
       return "expired";
     case "REPLAY":
       return "replay";
@@ -79,7 +80,8 @@ function failureKind(code: string): ResultKind {
 export function ScanFlow() {
   const { toast } = useToast();
   const [step, setStep] = useState<Step>("scan");
-  const [token, setToken] = useState<string | null>(null);
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -92,10 +94,26 @@ export function ScanFlow() {
     setStep("result");
   }
 
+  // Countdown for the challenge window; expire locally so the student isn't
+  // left typing into a dead token.
+  useEffect(() => {
+    if (step !== "code") return;
+    const id = setInterval(() => {
+      setSecondsLeft((s) => {
+        if (s <= 1) {
+          clearInterval(id);
+          showResult("expired", "Verification window expired. Please scan again.");
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [step]);
+
   async function handleScan(text: string) {
     if (busy || step !== "scan") return;
     setBusy(true);
-    setToken(text);
     try {
       const res = await fetch("/api/student/scan", {
         method: "POST",
@@ -108,13 +126,17 @@ export function ScanFlow() {
         showResult(failureKind(json?.error?.code ?? ""), json?.error?.message ?? "Scan rejected.");
         return;
       }
-      if (json.data.stage === "ALREADY_MARKED") {
+      if (json.data.status === "ALREADY_MARKED") {
         showResult("already", json.data.message);
         return;
       }
-      toast("QR verified", { variant: "success" });
+      // Hold the challenge token; the inline code step opens immediately (no
+      // navigation), and the QR's 20s TTL no longer constrains the flow.
+      setChallengeToken(json.data.challengeSessionToken);
+      setSecondsLeft(Number(json.data.expiresIn) || 120);
       setCode("");
       setCodeError(null);
+      toast("QR verified", { variant: "success" });
       setStep("code");
     } catch {
       showResult("error", "Network error. Check your connection and try again.");
@@ -135,7 +157,7 @@ export function ScanFlow() {
       const res = await fetch("/api/student/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token, code: code.trim() }),
+        body: JSON.stringify({ challengeSessionToken: challengeToken, code: code.trim() }),
       });
       const json = await res.json().catch(() => null);
 
@@ -160,7 +182,8 @@ export function ScanFlow() {
 
   function reset() {
     setStep("scan");
-    setToken(null);
+    setChallengeToken(null);
+    setSecondsLeft(0);
     setCode("");
     setCodeError(null);
   }
@@ -204,6 +227,10 @@ export function ScanFlow() {
                 <p className="text-base font-semibold">Enter classroom code</p>
                 <p className="max-w-xs text-sm text-muted-foreground">
                   Type the rotating code on screen to confirm you are in the room.
+                </p>
+                <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Clock className="h-3.5 w-3.5" />
+                  Time remaining: <span className="font-medium tabular-nums text-foreground">{secondsLeft}s</span>
                 </p>
               </div>
               <form onSubmit={submitCode} className="space-y-3">

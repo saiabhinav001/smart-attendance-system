@@ -3,24 +3,40 @@ import { Role } from "@prisma/client";
 import { format } from "date-fns";
 import { QrCode, ArrowRight, CheckCircle2, Clock, CalendarX, BookOpen } from "lucide-react";
 import { requireRole } from "@/lib/auth";
-import { getStudentContext, getStudentStats, getStudentHistory } from "@/lib/student";
+import { getStudentContext, getStudentStats } from "@/lib/student";
 import { AttendanceRing } from "@/components/student/attendance-ring";
 import { AttendanceChart } from "@/components/charts/attendance-chart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { EmptyState } from "@/components/shared/states";
+import { EmptyState, ErrorState } from "@/components/shared/states";
 
 export const dynamic = "force-dynamic";
 
 export default async function StudentDashboardPage() {
   const user = await requireRole(Role.STUDENT);
-  const student = await getStudentContext(user.id);
-  const [stats, history] = await Promise.all([
-    getStudentStats(student.id, student.sectionId),
-    getStudentHistory(student.id),
-  ]);
-  const recent = history.slice(0, 4);
+
+  // Resilient: a transient DB failure renders an error card, not a crash page.
+  const data = await (async () => {
+    const student = await getStudentContext(user.id);
+    const stats = await getStudentStats(student.id, student.sectionId);
+    return { student, stats };
+  })().catch(() => null);
+
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        <h1 className="text-xl font-semibold tracking-tight">Dashboard</h1>
+        <ErrorState
+          title="Couldn't load your attendance"
+          description="Please refresh in a moment."
+        />
+      </div>
+    );
+  }
+
+  const { student, stats } = data;
+  const recent = stats.recent.slice(0, 4);
   const firstName = user.name?.split(" ")[0] ?? "Student";
 
   return (

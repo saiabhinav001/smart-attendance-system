@@ -87,6 +87,6 @@ export const scanSchema = z.object({
 });
 
 export const verifySchema = z.object({
-  token: z.string().min(10, "Invalid QR payload"),
+  challengeSessionToken: z.string().min(10, "Missing verification token"),
   code: z.string().min(4, "Enter the classroom code").max(10),
 });

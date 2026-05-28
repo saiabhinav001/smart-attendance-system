@@ -10,14 +10,13 @@ import { KpiCard } from "@/components/shared/kpi-card";
 import { AttendanceChart, type AttendancePoint } from "@/components/charts/attendance-chart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { EmptyState } from "@/components/shared/states";
+import { EmptyState, ErrorState } from "@/components/shared/states";
 import { Button } from "@/components/ui/button";
 
 export const dynamic = "force-dynamic";
 
-export default async function FacultyOverviewPage() {
-  const user = await requireRole(Role.FACULTY);
-  const faculty = await getFacultyProfile(user.id);
+async function loadOverview(userId: string) {
+  const faculty = await getFacultyProfile(userId);
 
   const since = new Date();
   since.setDate(since.getDate() - 42);
@@ -61,13 +60,40 @@ export default async function FacultyOverviewPage() {
     }
   }
 
-  const recent = sessions.slice(0, 6);
+  return {
+    departmentName: faculty.department.name,
+    sessions,
+    activeCount,
+    recordCount,
+    rate,
+    trend,
+    recent: sessions.slice(0, 6),
+  };
+}
+
+export default async function FacultyOverviewPage() {
+  const user = await requireRole(Role.FACULTY);
+
+  // Resilient: a transient DB failure renders an error card, not a crash page.
+  const data = await loadOverview(user.id).catch(() => null);
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Overview" description="Attendance overview" />
+        <ErrorState
+          title="Dashboard temporarily unavailable"
+          description="We couldn't load your sessions right now. Please refresh in a moment."
+        />
+      </div>
+    );
+  }
+  const { departmentName, sessions, activeCount, recordCount, rate, trend, recent } = data;
 
   return (
     <div className="space-y-4">
       <PageHeader
         title={`Welcome, ${user.name?.split(" ")[0] ?? "Faculty"}`}
-        description={`${faculty.department.name} · attendance overview`}
+        description={`${departmentName} · attendance overview`}
         action={
           <Button asChild>
             <Link href="/faculty/sessions">

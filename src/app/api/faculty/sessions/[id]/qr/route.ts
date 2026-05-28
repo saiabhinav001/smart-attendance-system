@@ -1,4 +1,4 @@
-import { Role } from "@prisma/client";
+import { Role, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { ok, handleError, requireApiRole, AppError } from "@/lib/api";
 import { getOwnedSession } from "@/lib/faculty";
@@ -30,13 +30,17 @@ export async function GET(
     const { issuedAt, expiresAt } = windowBounds(session.startedAt, windowIndex);
     const code = deriveClassroomCode(session.codeSecret, session.id, windowIndex);
 
-    // One ChallengeWindow (and one nonce) per rotation window.
+    // One ChallengeWindow (and one nonce) per rotation window. Race-safe:
+    // read first (common path = window already exists), else create-or-recover.
+    // Concurrent QR refreshes that collide on @@unique([sessionId, windowIndex])
+    // are caught (P2002) and re-read instead of crashing.
     const where = { sessionId_windowIndex: { sessionId: session.id, windowIndex } };
     let window = await prisma.challengeWindow.findUnique({ where });
     if (!window) {
       try {
-        window = await prisma.challengeWindow.create({
-          data: {
+        window = await prisma.challengeWindow.upsert({
+          where,
+          create: {
             sessionId: session.id,
             windowIndex,
             nonce: generateNonce(),
@@ -44,6 +48,7 @@ export async function GET(
             issuedAt: new Date(issuedAt),
             expiresAt: new Date(expiresAt),
           },
+          update: {},
         });
         await logAudit({
           action: "QR_GENERATED",
@@ -53,9 +58,12 @@ export async function GET(
           entityId: session.id,
           metadata: { windowIndex },
         });
-      } catch {
-        // Concurrent request created it first — read it back.
-        window = await prisma.challengeWindow.findUnique({ where });
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+          window = await prisma.challengeWindow.findUnique({ where });
+        } else {
+          throw err;
+        }
       }
     }
     if (!window) throw new AppError("QR_ERROR", "Could not issue QR", 500);

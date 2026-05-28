@@ -62,8 +62,9 @@ export function SessionDetail({
   const [busy, setBusy] = useState(false);
 
   const live = session.status === "ACTIVE";
-  // 2s polling (Vercel-compatible) replaces the SSE stream.
-  const poll = usePoll<SessionRoster>(() => fetchRoster(session.id), 2000, live);
+  // 10s polling (Vercel-compatible) replaces the SSE stream; usePoll keeps
+  // stale data + tolerates transient blips so the indicator stays "Live".
+  const poll = usePoll<SessionRoster>(() => fetchRoster(session.id), 10000, live);
   const roster = live && poll.data ? poll.data : initialRoster;
   const { counts } = roster;
   const rate = counts.total > 0 ? (counts.marked / counts.total) * 100 : 0;

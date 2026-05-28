@@ -9,6 +9,9 @@ const envSchema = z.object({
   NEXTAUTH_URL: z.string().url(),
   QR_JWT_SECRET: z.string().min(16),
   QR_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(20),
+  // Lifetime of the post-scan challenge token (time the student has to type the
+  // classroom code after a successful QR scan). Decoupled from the 20s QR TTL.
+  SCAN_SESSION_TTL_SECONDS: z.coerce.number().int().positive().default(120),
   CHALLENGE_CODE_LENGTH: z.coerce.number().int().min(4).max(10).default(6),
   CHALLENGE_TTL_SECONDS: z.coerce.number().int().positive().default(120),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(5),

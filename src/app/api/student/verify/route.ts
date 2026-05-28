@@ -1,32 +1,26 @@
 import { Role, Prisma } from "@prisma/client";
 import { ok, fail, handleError, requireApiRole } from "@/lib/api";
-import { getStudentContext } from "@/lib/student";
-import {
-  validateScan,
-  isClassroomCodeValid,
-  attendanceStatusFor,
-} from "@/lib/attendance";
+import { getStudentIdentity } from "@/lib/student";
+import { isClassroomCodeValid, attendanceStatusFor } from "@/lib/attendance";
+import { verifyChallengeToken, type ChallengePayload } from "@/lib/qr";
 import { prisma } from "@/lib/prisma";
 import { logAudit } from "@/lib/audit";
 import { rateLimit } from "@/lib/rate-limit";
 import { env } from "@/lib/env";
 import { verifySchema } from "@/lib/validation";
 
-export const dynamic = "force-dynamic";
-
 /**
- * Production anti-proxy marking endpoint. Re-runs the full validation pipeline
- * (signature, 20s expiry, ACTIVE session, enrollment), then enforces:
- *  - replay protection: a QR nonce already used by this student is rejected
- *  - one attendance per student per session (app guard + DB unique constraint)
- *  - challenge-response: entered code must match the current rotating code
- * On success it writes the AttendanceRecord; the faculty SSE roster reflects it
- * on its next tick. Every rejection is audited as a suspicious attempt.
+ * Anti-proxy marking endpoint. Validates the post-scan challenge session token
+ * (minted by /scan after the QR passed signature + 20s expiry + session +
+ * enrollment checks) rather than the original 20s QR — this removes the
+ * "QR expired before code entry" failure without weakening security: the live
+ * classroom code is still required and re-checked against the current rotation.
+ * Enforces replay (nonce reuse), one-record-per-session, and rate limiting.
  */
 export async function POST(req: Request) {
   try {
     const user = await requireApiRole(Role.STUDENT);
-    const student = await getStudentContext(user.id);
+    const student = await getStudentIdentity(user.id);
 
     const audit = (
       action: Parameters<typeof logAudit>[0]["action"],
@@ -48,38 +42,65 @@ export async function POST(req: Request) {
       return fail("RATE_LIMITED", "Too many attempts. Please wait a moment.", 429);
     }
 
-    const { token, code } = verifySchema.parse(await req.json());
-    const result = await validateScan(token, { id: student.id, sectionId: student.sectionId });
+    const { challengeSessionToken, code } = verifySchema.parse(await req.json());
 
-    if (!result.ok) {
-      await audit(result.auditAction, result.sessionId, {
-        stage: "verify",
-        code: result.code,
-        reason: result.reason,
-      });
-      return fail(result.code, result.message, result.httpStatus);
+    // Validate the challenge session token (120s window) — not the QR.
+    let challenge: ChallengePayload | null = null;
+    try {
+      challenge = await verifyChallengeToken(challengeSessionToken);
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ERR_JWT_EXPIRED") {
+        await audit("SCAN_REJECTED_EXPIRED", undefined, { stage: "challenge" });
+        return fail("CHALLENGE_EXPIRED", "Your verification window expired. Please scan again.", 410);
+      }
+      await audit("SCAN_REJECTED_INVALID", undefined, { stage: "challenge" });
+      return fail("QR_INVALID", "Invalid verification token. Please scan again.", 400);
+    }
+    if (!challenge) {
+      return fail("QR_INVALID", "Invalid verification token. Please scan again.", 400);
     }
 
-    const { session, payload, existingRecordId, existingNonce } = result;
+    // The token must belong to the authenticated student.
+    if (challenge.studentId !== student.id) {
+      await audit("SCAN_REJECTED_INVALID", challenge.sessionId, { reason: "student_mismatch" });
+      return fail("QR_INVALID", "Invalid verification token.", 403);
+    }
 
-    // Replay vs duplicate. Same nonce reused -> replay; otherwise already marked.
-    if (existingRecordId) {
-      if (existingNonce === payload.nonce) {
-        await audit("REPLAY_BLOCKED", session.id, { nonce: payload.nonce });
+    // Session must still be ACTIVE.
+    const session = await prisma.attendanceSession.findUnique({
+      where: { id: challenge.sessionId },
+    });
+    if (!session) {
+      await audit("SCAN_REJECTED_INVALID", challenge.sessionId, { reason: "session_missing" });
+      return fail("SESSION_NOT_FOUND", "Attendance session not found.", 404);
+    }
+    if (session.status !== "ACTIVE") {
+      await audit("SCAN_REJECTED_INVALID", session.id, { reason: `status:${session.status}` });
+      return fail("SESSION_NOT_ACTIVE", "This session is no longer accepting attendance.", 409);
+    }
+
+    // Replay vs duplicate + one-record-per-session guard.
+    const existing = await prisma.attendanceRecord.findUnique({
+      where: { sessionId_studentId: { sessionId: session.id, studentId: student.id } },
+      select: { nonce: true },
+    });
+    if (existing) {
+      if (existing.nonce === challenge.nonce) {
+        await audit("REPLAY_BLOCKED", session.id, { nonce: challenge.nonce });
         return fail("REPLAY", "This QR code has already been used.", 409);
       }
       await audit("SCAN_REJECTED_INVALID", session.id, { reason: "duplicate_attendance" });
       return fail("DUPLICATE", "You are already marked present for this session.", 409);
     }
 
-    // Challenge-response: live classroom code must match the current rotation.
+    // Challenge-response: entered code must match the current rotating code.
     if (!isClassroomCodeValid(session, code)) {
       await audit("CHALLENGE_FAILED", session.id, { reason: "wrong_code" });
       return fail("WRONG_CODE", "Incorrect classroom code. Check the screen and retry.", 422);
     }
 
     const window = await prisma.challengeWindow.findUnique({
-      where: { nonce: payload.nonce },
+      where: { nonce: challenge.nonce },
       select: { id: true },
     });
     const status = attendanceStatusFor(session.startedAt);
@@ -91,11 +112,11 @@ export async function POST(req: Request) {
           studentId: student.id,
           challengeWindowId: window?.id ?? null,
           status,
-          nonce: payload.nonce,
+          nonce: challenge.nonce,
         },
       });
     } catch (err) {
-      // Unique race: someone/something marked between validation and insert.
+      // Unique race: marked between validation and insert.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         await audit("SCAN_REJECTED_INVALID", session.id, { reason: "duplicate_attendance_race" });
         return fail("DUPLICATE", "You are already marked present for this session.", 409);

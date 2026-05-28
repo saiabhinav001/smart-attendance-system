@@ -29,7 +29,9 @@ async function fetchQr(sessionId: string): Promise<QrResponse> {
 }
 
 export function QrDisplay({ sessionId }: { sessionId: string }) {
-  const { data, error } = usePoll<QrResponse>(() => fetchQr(sessionId), 2000);
+  // Refetch every 30s; the visible countdown is driven by a local 250ms ticker,
+  // and verification accepts the previous window's code as grace.
+  const { data, error } = usePoll<QrResponse>(() => fetchQr(sessionId), 30000);
   const [img, setImg] = useState<string | null>(null);
   const [remaining, setRemaining] = useState(0);
 

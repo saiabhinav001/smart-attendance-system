@@ -16,7 +16,7 @@ import { KpiCard } from "@/components/shared/kpi-card";
 import { AttendanceChart, type AttendancePoint } from "@/components/charts/attendance-chart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { EmptyState } from "@/components/shared/states";
+import { EmptyState, ErrorState } from "@/components/shared/states";
 import { formatPercent } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -27,39 +27,35 @@ async function getOverview() {
   const since = new Date();
   since.setDate(since.getDate() - 42);
 
-  const [
-    studentCount,
-    facultyCount,
-    courseCount,
-    sectionCount,
-    sessionCount,
-    recordCount,
-    closedSessions,
-    studentsBySection,
-    trendRecords,
-    recentSecurity,
-  ] = await Promise.all([
-    prisma.student.count(),
-    prisma.faculty.count(),
-    prisma.course.count(),
-    prisma.section.count(),
-    prisma.attendanceSession.count(),
-    prisma.attendanceRecord.count(),
-    prisma.attendanceSession.findMany({
-      where: { status: "CLOSED" },
-      select: { sectionId: true },
-    }),
-    prisma.student.groupBy({ by: ["sectionId"], _count: { _all: true } }),
-    prisma.attendanceRecord.findMany({
-      where: { markedAt: { gte: since } },
-      select: { markedAt: true, status: true },
-    }),
-    prisma.auditLog.findMany({
-      where: { action: { in: SECURITY_ACTIONS as never } },
-      orderBy: { createdAt: "desc" },
-      take: 5,
-    }),
-  ]);
+  // Two bounded batches instead of one 10-query burst, to cap concurrent
+  // connections on the pooled (PgBouncer) connection and avoid P2024 timeouts.
+  const [studentCount, facultyCount, courseCount, sectionCount, sessionCount] =
+    await Promise.all([
+      prisma.student.count(),
+      prisma.faculty.count(),
+      prisma.course.count(),
+      prisma.section.count(),
+      prisma.attendanceSession.count(),
+    ]);
+
+  const [recordCount, closedSessions, studentsBySection, trendRecords, recentSecurity] =
+    await Promise.all([
+      prisma.attendanceRecord.count(),
+      prisma.attendanceSession.findMany({
+        where: { status: "CLOSED" },
+        select: { sectionId: true },
+      }),
+      prisma.student.groupBy({ by: ["sectionId"], _count: { _all: true } }),
+      prisma.attendanceRecord.findMany({
+        where: { markedAt: { gte: since } },
+        select: { markedAt: true, status: true },
+      }),
+      prisma.auditLog.findMany({
+        where: { action: { in: SECURITY_ACTIONS as never } },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+      }),
+    ]);
 
   const sizeMap = new Map(studentsBySection.map((s) => [s.sectionId, s._count._all]));
   const expected = closedSessions.reduce((acc, s) => acc + (sizeMap.get(s.sectionId) ?? 0), 0);
@@ -95,7 +91,20 @@ async function getOverview() {
 
 export default async function AdminOverviewPage() {
   await requireRole(Role.ADMIN);
-  const o = await getOverview();
+
+  // Resilient: a transient DB failure renders an error card, not a crash page.
+  const o = await getOverview().catch(() => null);
+  if (!o) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Overview" description="Institution-wide attendance health and security activity." />
+        <ErrorState
+          title="Dashboard temporarily unavailable"
+          description="We couldn't load metrics right now. Please refresh in a moment."
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

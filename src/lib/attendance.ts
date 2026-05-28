@@ -2,7 +2,7 @@ import { decodeJwt } from "jose";
 import type { AttendanceSession, AuditAction } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import {
-  verifyQrToken,
+  verifyQrSignature,
   currentWindowIndex,
   deriveClassroomCode,
   type QrPayload,
@@ -35,10 +35,11 @@ export type ScanSuccess = {
 export type ScanResult = ScanSuccess | ScanFailure;
 
 /**
- * Anti-proxy validation pipeline shared by /scan (pre-check) and /verify
- * (marking). Enforces: signed JWT signature, 20s expiry, session ACTIVE,
- * section enrollment. Returns whether the student already has a record so the
- * caller can distinguish replay vs duplicate.
+ * Scan validation. The QR is verified for SIGNATURE ONLY (not expiry — the QR
+ * is session identification, not the time-gate). Enforces session ACTIVE +
+ * section enrollment, and reports whether the student already has a record so
+ * the caller can distinguish replay vs duplicate. The live rotating classroom
+ * code (checked at /verify) and ACTIVE session are the real anti-proxy gates.
  */
 export async function validateScan(
   token: string,
@@ -46,25 +47,14 @@ export async function validateScan(
 ): Promise<ScanResult> {
   let payload: QrPayload;
   try {
-    payload = await verifyQrToken(token);
-  } catch (err) {
-    const code = (err as { code?: string })?.code;
+    payload = await verifyQrSignature(token);
+  } catch {
     let sessionId: string | undefined;
     try {
       const decoded = decodeJwt(token);
       if (typeof decoded.sessionId === "string") sessionId = decoded.sessionId;
     } catch {
       /* unparseable token */
-    }
-    if (code === "ERR_JWT_EXPIRED") {
-      return {
-        ok: false,
-        code: "QR_EXPIRED",
-        message: "This QR code has expired. Scan the current one on screen.",
-        httpStatus: 410,
-        auditAction: "SCAN_REJECTED_EXPIRED",
-        sessionId,
-      };
     }
     return {
       ok: false,

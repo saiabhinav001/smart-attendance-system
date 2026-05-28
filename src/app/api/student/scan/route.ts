@@ -1,25 +1,24 @@
 import { Role } from "@prisma/client";
 import { ok, fail, handleError, requireApiRole } from "@/lib/api";
-import { getStudentContext } from "@/lib/student";
+import { getStudentIdentity } from "@/lib/student";
 import { validateScan } from "@/lib/attendance";
+import { signChallengeToken, SCAN_SESSION_TTL_SECONDS } from "@/lib/qr";
 import { logAudit } from "@/lib/audit";
 import { rateLimit } from "@/lib/rate-limit";
 import { env } from "@/lib/env";
 import { scanSchema } from "@/lib/validation";
 
-export const dynamic = "force-dynamic";
-
 /**
- * Pre-validate a scanned QR: signature + 20s expiry + ACTIVE session +
- * section enrollment. Does not mark attendance — it advances the UX to the
- * classroom-code step (or reports that the student is already marked).
- * Rejections are audited as suspicious attempts and surface on the faculty
- * live roster.
+ * Validate a scanned QR: signature + 20s expiry + ACTIVE session + section
+ * enrollment + duplicate + rate limit. On success it mints a short-lived
+ * challenge session token (SCAN_SESSION_TTL_SECONDS) so the student can enter
+ * the classroom code without racing the 20s QR expiry. No attendance is marked
+ * here. Rejections are audited and surface on the faculty live roster.
  */
 export async function POST(req: Request) {
   try {
     const user = await requireApiRole(Role.STUDENT);
-    const student = await getStudentContext(user.id);
+    const student = await getStudentIdentity(user.id);
 
     const limit = rateLimit(`scan:${student.id}`, env.RATE_LIMIT_MAX, env.RATE_LIMIT_WINDOW_SECONDS);
     if (!limit.allowed) {
@@ -50,14 +49,22 @@ export async function POST(req: Request) {
 
     if (result.existingRecordId) {
       return ok({
-        stage: "ALREADY_MARKED",
+        status: "ALREADY_MARKED",
         message: "You are already marked present for this session.",
       });
     }
 
-    return ok({
-      stage: "AWAITING_CODE",
+    const challengeSessionToken = await signChallengeToken({
       sessionId: result.session.id,
+      studentId: student.id,
+      nonce: result.payload.nonce,
+      challengeSeed: result.payload.challengeSeed,
+    });
+
+    return ok({
+      status: "AWAITING_CODE",
+      challengeSessionToken,
+      expiresIn: SCAN_SESSION_TTL_SECONDS,
       message: "QR verified. Enter the classroom code shown by your faculty.",
     });
   } catch (e) {
